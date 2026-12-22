@@ -2,7 +2,7 @@
 //! All shared state lives in one mutex that is never held across an `.await`.
 
 use crate::dlna::{DlnaItem, DlnaServer};
-use crate::fileserver::FileServer;
+use crate::fileserver::{Ctl, FileServer};
 use crate::library::{self, Track};
 use crate::ssdp;
 use crate::wiim::{self, Device, DeviceInfo};
@@ -214,6 +214,17 @@ impl Core {
     pub fn start(self: &Arc<Self>) {
         let c = self.clone();
         tauri::async_runtime::spawn(async move { c.poll_loop().await });
+        if let Some(mut rx) = self.files.take_ctl() {
+            let c = self.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        Ctl::Next => c.next().await,
+                        Ctl::Previous => c.previous().await,
+                    }
+                }
+            });
+        }
         self.rescan_library();
     }
 

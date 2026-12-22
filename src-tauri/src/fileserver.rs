@@ -3,12 +3,14 @@
 //! Only files that were explicitly registered are reachable.
 
 use axum::{
-    extract::{Path, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
+use std::net::{IpAddr, SocketAddr};
+use tokio::sync::mpsc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,8 +20,17 @@ use tower_http::services::ServeFile;
 
 use crate::library;
 
+/// What another controller on the LAN may ask of the player: skip tracks, as the TV remote does.
+#[derive(Clone, Copy, Debug)]
+pub enum Ctl {
+    Next,
+    Previous,
+}
+
 pub struct FileServer {
     pub port: u16,
+    ctl_tx: mpsc::UnboundedSender<Ctl>,
+    ctl_rx: Mutex<Option<mpsc::UnboundedReceiver<Ctl>>>,
     paths: Mutex<Vec<PathBuf>>,
     index: Mutex<HashMap<PathBuf, u32>>,
     art: Mutex<HashMap<u32, Option<(Vec<u8>, String)>>>,
@@ -29,8 +40,11 @@ impl FileServer {
     pub async fn start() -> Result<Arc<FileServer>, String> {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let fs = Arc::new(FileServer {
             port,
+            ctl_tx,
+            ctl_rx: Mutex::new(Some(ctl_rx)),
             paths: Mutex::new(Vec::new()),
             index: Mutex::new(HashMap::new()),
             art: Mutex::new(HashMap::new()),
@@ -38,9 +52,10 @@ impl FileServer {
         let app = Router::new()
             .route("/f/{id}/{name}", get(serve_file))
             .route("/art/{id}", get(serve_art))
+            .route("/ctl/{cmd}", post(serve_ctl))
             .with_state(fs.clone());
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
         });
         Ok(fs)
     }
@@ -63,6 +78,11 @@ impl FileServer {
         let path = self.paths.lock().unwrap()[id as usize].clone();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         format!("http://{ip}:{}/f/{id}/{}", self.port, utf8_percent_encode(&name, NON_ALPHANUMERIC))
+    }
+
+    /// The receiving end of the control requests; taken once, by the core.
+    pub fn take_ctl(&self) -> Option<mpsc::UnboundedReceiver<Ctl>> {
+        self.ctl_rx.lock().unwrap().take()
     }
 
     pub fn art_url(&self, ip: &str, id: u32) -> String {
@@ -107,4 +127,26 @@ async fn serve_art(State(fs): State<Arc<FileServer>>, Path(id): Path<u32>) -> Re
         Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "max-age=3600".into())], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
+        IpAddr::V6(v) => v.is_loopback() || v.to_ipv4_mapped().map(|v| v.is_loopback() || v.is_private() || v.is_link_local()).unwrap_or(false),
+    }
+}
+
+/// POST /ctl/next and /ctl/previous: for the WiiM player on the TV, whose remote keys have no queue to walk when the music was
+/// started here. Only for devices on the home network, and not for a web page (a browser sends Origin).
+async fn serve_ctl(State(fs): State<Arc<FileServer>>, Path(cmd): Path<String>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> StatusCode {
+    if !is_local(peer.ip()) || req.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN;
+    }
+    let c = match cmd.as_str() {
+        "next" => Ctl::Next,
+        "previous" => Ctl::Previous,
+        _ => return StatusCode::NOT_FOUND,
+    };
+    let _ = fs.ctl_tx.send(c);
+    StatusCode::NO_CONTENT
 }
